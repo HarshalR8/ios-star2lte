@@ -100,10 +100,224 @@ index 5e1f965..372c027 100644
  		return false;
  	}
 diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
-index 65a82e8..c98c0bc 100644
+index 65a82e8..67232b7 100644
 --- a/bsd/dev/herolte_gpu.c
 +++ b/bsd/dev/herolte_gpu.c
-@@ -3049,4 +3049,332 @@ herolte_gpu_probe(void)
+@@ -36,12 +36,36 @@ bool herolte_gpu_map(uint64_t va, const uint64_t *pages, unsigned n);
+ void herolte_gpu_unmap(uint64_t va, unsigned n);
+ uint32_t herolte_gpu_submit(unsigned js, uint64_t jc, uint64_t *us);
+ 
++#if defined(ARM64_BOARD_CONFIG_STAR2LTE)
++/* Exynos 9810: pd-embedded_g3d (PMU +0x4040 CONFIGURATION, +0x4044 STATUS),
++ * CMU_G3D, mali@17500000 (the 9810 kernel's device tree). */
++#define HG_PMU_PA       0x14060000u
++#define HG_PMU_G3D_CONF 0x4040u
++#define HG_PMU_G3D_STAT 0x4044u
++#define HG_PMU_G3D_AUX  0x4044u
++#define HG_CMU_PA       0x17400000u
++#define HG_GPU_PA       0x17500000u
++/* AArch64 4 KB page (Bifrost): valid, page, AF, inner shareable, RW, attr 0. */
++#define HG_PTE_LEAF     0x743ull
++/* AS_TRANSCFG: AArch64 tables, 4 KB, input bits 48 (55 - 48 = 7), uncached walk. */
++#define HG_AS_TRANSCFG  (6u | (7u << 6) | (1u << 24))
++#else
+ #define HG_PMU_PA       0x105c0000u
+ #define HG_PMU_G3D_CONF 0x4060u
+ #define HG_PMU_G3D_STAT 0x4064u
+ #define HG_PMU_G3D_AUX  0x6104u         /* second exynos-snapshot condition */
+ #define HG_CMU_PA       0x14aa0000u
+ #define HG_GPU_PA       0x14ac0000u
++/* Mali-LPAE leaf (Midgard): read/write, outer shareable, noncached. */
++#define HG_PTE_LEAF     0x2c1ull
++#endif
++
++#if defined(ARM64_BOARD_CONFIG_STAR2LTE)
++/* The G72's rail and reset (end of this file, stage 2), for hg_bringup. */
++static vm_offset_t s9g_gpu;
++static bool s9g_rail(uint32_t mv);
++static bool s9g_reset(void);
++#endif
+ 
+ /* Mali Midgard register offsets (Linux mali_kbase / Panfrost). */
+ #define GPU_ID                  0x000
+@@ -211,7 +235,11 @@ hg_pmic_dump(void)
+ #define HG_GREEN        0xff00ff00u
+ 
+ /* Panel scanout (mkadt_herolte.py FB_BASE) and the square to clear. */
++#if defined(ARM64_BOARD_CONFIG_STAR2LTE)
++#define HG_FB_PA        0xcc000000ull   /* the S9+ scanout (first 2560 rows mapped) */
++#else
+ #define HG_FB_PA        0xe2a00000ull
++#endif
+ #define HG_FB_STRIDE    5760u
+ #define HG_SQ_X         656u            /* (1440 - 128) / 2, 16-pixel aligned */
+ #define HG_SQ_Y         1216u           /* (2560 - 128) / 2 */
+@@ -306,7 +334,7 @@ hg_tables(bool panel, const uint64_t *src, unsigned src_n)
+ 	l2t[(HG_TEST_VA >> 21) & 0x1ff] = (HG_TEST_PA + 0x3000) | 3;
+ 	for (unsigned i = 0; i < HG_DATA_PAGES; i++) {
+ 		/* Mali-LPAE leaf: read/write, outer shareable, noncached. */
+-		l3[i] = (HG_TEST_PA + HG_DATA_OFF + i * 0x1000) | 0x2c1;
++		l3[i] = (HG_TEST_PA + HG_DATA_OFF + i * 0x1000) | HG_PTE_LEAF;
+ 	}
+ 	if (panel) {
+ 		unsigned pages = (HG_PANEL_BYTES + 0xfff) / 0x1000;
+@@ -315,7 +343,7 @@ hg_tables(bool panel, const uint64_t *src, unsigned src_n)
+ 			volatile uint64_t *pl3 = (volatile uint64_t *)(hg_mem + table);
+ 			l2t[((HG_PANEL_VA >> 21) & 0x1ff) + t] = (HG_TEST_PA + table) | 3;
+ 			for (unsigned i = 0; i < 512 && t * 512 + i < pages; i++) {
+-				pl3[i] = (HG_FB_PA + (uint64_t)(t * 512 + i) * 0x1000) | 0x2c1;
++				pl3[i] = (HG_FB_PA + (uint64_t)(t * 512 + i) * 0x1000) | HG_PTE_LEAF;
+ 			}
+ 		}
+ 	}
+@@ -324,7 +352,7 @@ hg_tables(bool panel, const uint64_t *src, unsigned src_n)
+ 		volatile uint64_t *sl3 = (volatile uint64_t *)(hg_mem + table);
+ 		l2t[((HG_SRC_VA >> 21) & 0x1ff) + t] = (HG_TEST_PA + table) | 3;
+ 		for (unsigned i = 0; i < 512 && t * 512 + i < src_n; i++) {
+-			sl3[i] = src[t * 512 + i] | 0x2c1;
++			sl3[i] = src[t * 512 + i] | HG_PTE_LEAF;
+ 		}
+ 	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+@@ -360,6 +388,12 @@ static LCK_MTX_DECLARE(hg_mtx_store, &hg_grp);
+ static void
+ hg_quirks(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_STAR2LTE)
++	/* G72 (panfrost): no coherency; L2_MMU_CONFIG's external read/write limits off. */
++	hg_wr(hg_gpu, 0x304, 31);
++	hg_wr(hg_gpu, 0xf0c, hg_rd(hg_gpu, 0xf0c) & ~(0xfu << 24));
++	return;
++#endif
+ 	hg_wr(hg_gpu, 0xf04, hg_rd(hg_gpu, 0xf04) | (1u << 16));       /* SC_LS_ALLOW_ATTR_TYPES */
+ 	hg_wr(hg_gpu, 0xf08, hg_rd(hg_gpu, 0xf08) | 1u);                /* TC_CLOCK_GATE_OVERRIDE */
+ 	hg_wr(hg_gpu, 0xf00, 0x3fu << 3);                               /* JM_JOB_THROTTLE_LIMIT */
+@@ -377,6 +411,9 @@ static uint64_t hg_us_since(uint64_t start);
+ static void
+ hg_clock_report(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_STAR2LTE)
++	return;         /* 0x10570000 is the 8890's CMU_TOP, not the 9810's */
++#endif
+ 	vm_offset_t top = ml_io_map(0x10570000u, 0x1000);
+ 	vm_offset_t g3d = ml_io_map(0x14aa0000u, 0x1000);
+ 	if (top && g3d) {
+@@ -410,6 +447,10 @@ hg_clock_report(void)
+ static void
+ hg_clock_set(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_STAR2LTE)
++	/* The S9+'s rail is raised by s9g_rail() in hg_bringup; PLL_G3D stays at S-Boot's 260 MHz. */
++	return;
++#endif
+ 	extern bool herolte_apm_g3d_voltage(uint8_t value);
+ 	/*
+ 	 * This phone's own table, as its Samsung kernel prints it (asv_table, G3D
+@@ -612,7 +653,7 @@ hg_read_fault_probe(uint64_t job_va)
+ 	printf("HEROLTE GPU: tables l0 %#llx (expect %#llx) l1 %#llx (expect %#llx) l2[test] %#llx (expect %#llx) l3[0] %#llx (expect %#llx)\n",
+ 	    tables[0], (uint64_t)(HG_TEST_PA + 0x1000) | 3, tables[0x1000 / 8], (uint64_t)(HG_TEST_PA + 0x2000) | 3,
+ 	    tables[0x2000 / 8 + ((HG_TEST_VA >> 21) & 0x1ff)], (uint64_t)(HG_TEST_PA + 0x3000) | 3, tables[0x3000 / 8],
+-	    (uint64_t)(HG_TEST_PA + HG_DATA_OFF) | 0x2c1);
++	    (uint64_t)(HG_TEST_PA + HG_DATA_OFF) | HG_PTE_LEAF);
+ 	printf("HEROLTE GPU: AS0 transtab %#x%08x memattr %#x transcfg %#x\n", hg_rd(hg_gpu, AS0 + 0x04), hg_rd(hg_gpu, AS0 + 0x00),
+ 	    hg_rd(hg_gpu, AS0 + 0x08), hg_rd(hg_gpu, AS0 + 0x30));
+ 	uint64_t pte = hgu_pte(job_va);
+@@ -728,11 +769,21 @@ hg_run(unsigned js, const char *what)
+ 	 * tables are rebuilt or the GPU recovered (an UPDATE per job cost
+ 	 * backboardd ~57 MMU round trips a frame). */
+ 	if (!hg_as_ok) {
++#if defined(ARM64_BOARD_CONFIG_STAR2LTE)
++		uint64_t transtab = HG_TEST_PA;
++		hg_wr(hg_gpu, AS0 + 0x00, (uint32_t)transtab);
++		hg_wr(hg_gpu, AS0 + 0x04, (uint32_t)(transtab >> 32));
++		hg_wr(hg_gpu, AS0 + 0x30, HG_AS_TRANSCFG);
++		hg_wr(hg_gpu, AS0 + 0x34, 0);
++		hg_wr(hg_gpu, AS0 + 0x08, 0x88888888u);
++		hg_wr(hg_gpu, AS0 + 0x0c, 0x88888888u);
++#else
+ 		uint64_t transtab = HG_TEST_PA | 0x7;
+ 		hg_wr(hg_gpu, AS0 + 0x00, (uint32_t)transtab);
+ 		hg_wr(hg_gpu, AS0 + 0x04, (uint32_t)(transtab >> 32));
+ 		hg_wr(hg_gpu, AS0 + 0x08, 0x888d88);
+ 		hg_wr(hg_gpu, AS0 + 0x0c, 0);
++#endif
+ 		hg_wr(hg_gpu, AS0 + 0x18, 1);           /* AS_COMMAND_UPDATE */
+ 		for (unsigned i = 0; i < 10000 && (hg_rd(hg_gpu, AS0 + 0x28) & 1); i++) {
+ 			delay(10);
+@@ -1074,7 +1125,7 @@ hg_draw(uint64_t hold, bool tex)
+ 	volatile uint64_t *sl3 = (volatile uint64_t *)(hg_mem + HG_SCR_L3_OFF);
+ 	l2t[(HG_SCR_VA >> 21) & 0x1ff] = (HG_TEST_PA + HG_SCR_L3_OFF) | 3;
+ 	for (unsigned i = 0; i < 512; i++) {
+-		sl3[i] = (HG_SCR_PA + i * 0x1000ull) | 0x2c1;
++		sl3[i] = (HG_SCR_PA + i * 0x1000ull) | HG_PTE_LEAF;
+ 	}
+ 	hg_zero(scr, S_HEAP + S_HEAP_BYTES);
+ 
+@@ -1443,6 +1494,17 @@ hg_bringup(void)
+ 		return hg_up_state == 1;
+ 	}
+ 	hg_up_state = -1;
++#if defined(ARM64_BOARD_CONFIG_STAR2LTE)
++	/* Stage 3: user-space GPU work (HeroGPU, Mesa) only with s9gpu=4. */
++	{
++		uint32_t mode = 0;
++		PE_parse_boot_argn("s9gpu", &mode, sizeof(mode));
++		if (mode < 4) {
++			printf("HEROLTE GPU: bring-up: s9gpu=%u, the G72 is left alone\n", mode);
++			return false;
++		}
++	}
++#endif
+ 	vm_offset_t pmu = ml_io_map(HG_PMU_PA, 0x8000);
+ 	if (!pmu || !hg_powered(pmu)) {
+ 		printf("HEROLTE GPU: bring-up: G3D domain off\n");
+@@ -1460,6 +1522,18 @@ hg_bringup(void)
+ 		return false;
+ 	}
+ 	hg_clock_set();
++#if defined(ARM64_BOARD_CONFIG_STAR2LTE)
++	/* The G72 at S-Boot's 644 mV faults or hangs: the rail first, then a reset. */
++	{
++		uint32_t mv = 750;
++		PE_parse_boot_argn("s9gpu_mv", &mv, sizeof(mv));
++		s9g_gpu = hg_gpu;
++		if (!s9g_rail(mv) || !s9g_reset()) {
++			printf("HEROLTE GPU: bring-up: G72 rail or reset failed\n");
++			return false;
++		}
++	}
++#endif
+ 	uint32_t all = hg_rd(hg_gpu, SHADER_PRESENT_LO);
+ 	if (!hg_power(L2_PWRON_LO, L2_READY_LO, hg_rd(hg_gpu, L2_PRESENT_LO), "L2") ||
+ 	    !hg_power(SHADER_PWRON_LO, SHADER_READY_LO, all, "all shader cores") ||
+@@ -1480,7 +1554,7 @@ hg_bringup(void)
+ 	volatile uint64_t *sl3 = (volatile uint64_t *)(hg_mem + HG_SCR_L3_OFF);
+ 	l2t[(HG_SCR_VA >> 21) & 0x1ff] = (HG_TEST_PA + HG_SCR_L3_OFF) | 3;
+ 	for (unsigned i = 0; i < 512; i++) {
+-		sl3[i] = (HG_SCR_PA + i * 0x1000ull) | 0x2c1;
++		sl3[i] = (HG_SCR_PA + i * 0x1000ull) | HG_PTE_LEAF;
+ 	}
+ 	hg_zero(scr, S_HEAP + S_HEAP_BYTES);
+ 	hg_zero(scr + HGP_L3_OFF, HGP_SLOTS * HGP_SLOT_TABLES * 0x1000);
+@@ -1642,7 +1716,7 @@ hgp_map_locked(uint32_t id, const uint64_t *pages, unsigned n)
+ 		volatile uint64_t *l3 = (volatile uint64_t *)(hgp_scr + table);
+ 		for (unsigned i = 0; i < 512; i++) {
+ 			unsigned p = t * 512 + i;
+-			l3[i] = p < n ? (pages[p] | 0x2c1) : 0;
++			l3[i] = p < n ? (pages[p] | HG_PTE_LEAF) : 0;
+ 		}
+ 		l2t[((va >> 21) & 0x1ff) + t] = (HG_SCR_PA + table) | 3;
+ 	}
+@@ -1840,7 +1914,7 @@ hgu_set_locked(uint64_t va, const uint64_t *pages, unsigned n)
+ 			l2[l2i] = (HGU_POOL_PA + table) | 3;
+ 		}
+ 		volatile uint64_t *l3 = (volatile uint64_t *)(hgu_pool + (hgu_l3_of[l2i] - 1u) * 0x1000);
+-		l3[(a >> 12) & 0x1ff] = pages ? ((pages[i] & ~0xfffull) | 0x2c1) : 0;
++		l3[(a >> 12) & 0x1ff] = pages ? ((pages[i] & ~0xfffull) | HG_PTE_LEAF) : 0;
+ 	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	return hgp_mmu_flush(HGU_VA_BASE, 30);
+@@ -3049,4 +3123,332 @@ herolte_gpu_probe(void)
  		thread_deallocate(thread);
  	}
  }
@@ -198,7 +412,7 @@ index 65a82e8..c98c0bc 100644
 +#define S9G_TEST_VA         0x40000000ull
 +#define S9G_PAGES           6           /* root, L1, L2, L3, job, spare */
 +
-+static vm_offset_t s9g_gpu, s9g_mem;
++static vm_offset_t s9g_mem;
 +static uint64_t s9g_pa;
 +static uint32_t s9g_shader, s9g_l2;
 +
@@ -1327,27 +1541,19 @@ index 61aaef9..8bdbf60 100644
  	setProperty("SurfaceHeight", (unsigned long long)(113 << 16), 32);
  #else
 diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
-index d1099ff..eb1c011 100644
+index d1099ff..9a5f1bd 100644
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -89,14 +89,16 @@ const char * gIOKernelConfigTables =
+@@ -89,7 +89,9 @@ const char * gIOKernelConfigTables =
      "     'IOProviderClass' = IOResources;"
      "     'IOMatchCategory' = SweetHIDTouch;"
      "   },"
 -#if !defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_HEROLTE)
-+/* STAR2LTE: the fuel gauge and Mali drivers use Exynos 8890 addresses. */
++/* STAR2LTE: the fuel gauge uses Exynos 8890 addresses (HeroGPU is S9+-aware). */
 +#if (!defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_HEROLTE)) && \
 +    !defined(ARM64_BOARD_CONFIG_STAR2LTE)
      "   {"
      "     'IOClass'         = SweetBattery;"
-     "     'IOProviderClass' = IOResources;"
-     "     'IOMatchCategory' = SweetBattery;"
-     "   },"
- #endif
--#if defined(ARM64_BOARD_CONFIG_HEROLTE)
-+#if defined(ARM64_BOARD_CONFIG_HEROLTE) && !defined(ARM64_BOARD_CONFIG_STAR2LTE)
-     "   {"
-     "     'IOClass'         = HeroGPU;"
      "     'IOProviderClass' = IOResources;"
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
 index 10449ab..b5ac7f1 100644
