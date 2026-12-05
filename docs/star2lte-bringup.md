@@ -156,6 +156,32 @@ scaledCopy 56 ms -> 8.5 ms a frame; up to 19.8 fps while interacting. backboardd
 (SiriTTSSynthesizer, MacinTalkAUSP, KonaSynthesizer abort, sig 6). Next boot adds
 `ReportCrash,MacinTalkAUSP,KonaSynthesizer` to heronoexec.
 
+## GPU port from danstronics (2026-12-05)
+
+Boot 19 (`s9gpu=2`): G3D on from S-Boot (conf 0xf, status 0x10000f), GPU_ID `0x62210010`
+(G72), shader_present `0x5771777` (MP18), AS 0xff, JS 0x7, MMU_FEATURES 0x2830. Red status bar
+still there with the XR canvas: likely MobileGestalt's cache from the native boots (hero-run
+removes it once, as on the S7).
+
+Ported from danstronics/ios-s9plus-exynos `core/drivers/gpu/hakios.mali.c` (HakiOS, APSL 2.0):
+BUCK6 (vdd_g3d, B6OUT 0x2B) raised to 750 mV through ACPM before any GPU access (S-Boot's 644 mV
+faults or hangs the G72); soft/hard reset; COHERENCY 31; L2_MMU_CONFIG limits off; AArch64
+4 KB tables (TRANSCFG 6 | 7 << 6, uncached walk, MEMATTR 0x88888888). Their whole stack
+(xnuloader, MiniIOMobileFramebuffer, HakiosMali, hakios-drm, iOS 16.5 on SYSTEM with volatile
+data and a 600 s timer) is not ours, so the hardware facts were ported onto the S7's HeroGPU
+path, which herodrm/Mesa/EAGL already use.
+
+- `s9gpu=3`: stage 2 self-test (rail, reset, cores, write-value job in identity and AArch64 mode).
+- `s9gpu=4`: HeroGPU on the G72 (HG_PTE_LEAF 0x743, AS_TRANSCFG, G72 quirks, rail + reset in
+  hg_bringup). The S7's sweetfb_gpu scaler is Midgard machine code and does not apply.
+- Stage 4: `herogl=1` injects `/private/var/herolte/lib/libheroeagl.dylib` into backboardd;
+  the `mesa-ios` workflow builds Mesa 25.0.7 Panfrost (G72 = Bifrost v6), EAGL and hero-run;
+  `HEROLTE_DROP_DEV=/dev/block/platform/11120000.ufs/by-name/USERDATA tools/herolte-drop.py adb
+  autorun=out/hero-run lib/...=out/lib/...` puts them on the phone.
+- Wi-Fi plan: their `hakios.exynos_pcie.c` (PCIe0 at 0x116A0000, BCM4361 power/reset pins) for
+  the link, then the S7's own Broadcom msgbuf driver adapted from BCM4359 to BCM4361, firmware
+  from the phone's VENDOR partition.
+
 ## Hardware map (from sources, unverified on the phone)
 
 Sources: `LineageOS/android_kernel_samsung_universal9810` branch

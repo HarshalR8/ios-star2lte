@@ -22,7 +22,8 @@ import subprocess
 import sys
 import time
 
-DEV = '/dev/block/platform/155a0000.ufs/by-name/USERDATA'
+# HEROLTE_DROP_DEV overrides it (star2lte: /dev/block/platform/11120000.ufs/by-name/USERDATA).
+DEV = os.environ.get('HEROLTE_DROP_DEV', '/dev/block/platform/155a0000.ufs/by-name/USERDATA')
 BLOCK = 4096
 LOG_BLOCKS = 1 + (4 << 20) // BLOCK
 DROP_BLOCKS = 32768
