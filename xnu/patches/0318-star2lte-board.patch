@@ -100,10 +100,10 @@ index 5e1f965..372c027 100644
  		return false;
  	}
 diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
-index 65a82e8..59379f9 100644
+index 65a82e8..c98c0bc 100644
 --- a/bsd/dev/herolte_gpu.c
 +++ b/bsd/dev/herolte_gpu.c
-@@ -3049,4 +3049,94 @@ herolte_gpu_probe(void)
+@@ -3049,4 +3049,332 @@ herolte_gpu_probe(void)
  		thread_deallocate(thread);
  	}
  }
@@ -145,6 +145,238 @@ index 65a82e8..59379f9 100644
 +	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
 +	    "x16", "x17", "memory");
 +	return (int64_t)x0;
++}
++
++/*
++ * Stage 2 (s9gpu=3): the G72 runs a job. The sequence and the G72's settings
++ * follow danstronics/ios-s9plus-exynos core/drivers/gpu/hakios.mali.c
++ * (HakiOS, APSL 2.0, itself after Linux panfrost and Samsung's 9810 kernel):
++ *  - the rail first: S-Boot leaves BUCK6 (vdd_g3d, B6OUT 0x2B, 300 mV +
++ *    6.25 mV a step) at 644 mV, where the G72 faults or hangs the SoC; raise
++ *    it through ACPM (s9gpu_mv, default 750 as their installed build) before
++ *    any reset or job
++ *  - a soft (else hard) reset, COHERENCY_ENABLE = 31 (none), L2_MMU_CONFIG's
++ *    external read/write limits cleared (panfrost's G72 quirk)
++ *  - L2, then the shader cores, then the tiler powered
++ *  - a "write value" job on slot 1 (JS_CONFIG AS 0, caches flushed both
++ *    ends): first with AS0 in identity mode (TRANSCFG 2), then through
++ *    AArch64 4 KB tables, four levels for the G72's 48 address bits
++ *    (TRANSCFG 6 | (55 - 48) << 6, the walk uncached), MEMATTR 0x88888888
++ * Memory is the kernel's, contiguous; the processor's caches are cleaned and
++ * invalidated around everything the GPU reads or writes (no coherency).
++ */
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <arm/caches_internal.h>
++extern bool star2lte_pmic_read(uint8_t reg, uint8_t *val);
++extern bool star2lte_pmic_write(uint8_t reg, uint8_t val);
++
++#define S9G_B6CTRL          0x2a
++#define S9G_B6OUT           0x2b
++#define S9G_B6OUT_MOST      0x68        /* 950 mV, the regulator's most */
++#define S9G_INT_RAWSTAT     0x020
++#define S9G_INT_CLEAR       0x024
++#define S9G_INT_MASK        0x028
++#define S9G_CMD             0x030
++#define S9G_RESET_DONE      (1u << 8)
++#define S9G_SHADER_READY    0x140
++#define S9G_TILER_READY     0x150
++#define S9G_L2_READY        0x160
++#define S9G_SHADER_PWRON    0x180
++#define S9G_TILER_PWRON     0x190
++#define S9G_L2_PWRON        0x1a0
++#define S9G_COHERENCY       0x304
++#define S9G_L2_MMU_CONFIG   0xf0c
++#define S9G_JOB_RAWSTAT     0x1000
++#define S9G_JOB_CLEAR       0x1004
++#define S9G_JOB_MASK        0x1008
++#define S9G_JS1             0x1880
++#define S9G_JS_CONFIG       ((3u << 8) | (3u << 12) | (8u << 16))
++#define S9G_AS0             0x2400
++#define S9G_PTE_TABLE       3ull
++#define S9G_PTE_PAGE        (3ull | (1ull << 10) | (3ull << 8) | (1ull << 6))  /* AF, inner, RW */
++#define S9G_TEST_VA         0x40000000ull
++#define S9G_PAGES           6           /* root, L1, L2, L3, job, spare */
++
++static vm_offset_t s9g_gpu, s9g_mem;
++static uint64_t s9g_pa;
++static uint32_t s9g_shader, s9g_l2;
++
++static bool
++s9g_wait(uint32_t off, uint32_t mask, uint32_t want, uint32_t us)
++{
++	for (uint32_t i = 0; i <= us / 10; i++) {
++		if ((hg_rd(s9g_gpu, off) & mask) == want) {
++			return true;
++		}
++		delay(10);
++	}
++	return false;
++}
++
++static void
++s9g_flush(uint32_t page)
++{
++	flush_dcache64((addr64_t)(s9g_pa + (uint64_t)page * 4096), 4096, TRUE);
++}
++
++static bool
++s9g_rail(uint32_t mv)
++{
++	uint8_t ctrl = 0, out = 0;
++	if (!star2lte_pmic_read(S9G_B6CTRL, &ctrl) || !star2lte_pmic_read(S9G_B6OUT, &out)) {
++		printf("STAR2LTE GPU: BUCK6 not readable through ACPM; the GPU is not touched\n");
++		return false;
++	}
++	uint32_t vsel = (mv - 300) * 4 / 25;
++	if (mv < 600 || vsel > S9G_B6OUT_MOST) {
++		vsel = S9G_B6OUT_MOST < 72 ? S9G_B6OUT_MOST : 72;
++	}
++	printf("STAR2LTE GPU: BUCK6 B6CTRL %#x B6OUT %#x (%u mV), want %#x (%u mV)\n", ctrl, out,
++	    300 + out * 25 / 4, vsel, 300 + vsel * 25 / 4);
++	if (out == vsel) {
++		return true;
++	}
++	for (int attempt = 0; attempt < 5; attempt++) {
++		if (star2lte_pmic_write(S9G_B6OUT, (uint8_t)vsel) && star2lte_pmic_read(S9G_B6OUT, &out) && out == vsel) {
++			delay(200);
++			printf("STAR2LTE GPU: BUCK6 raised to %u mV\n", 300 + out * 25 / 4);
++			return true;
++		}
++		delay(100000);
++	}
++	printf("STAR2LTE GPU: BUCK6 not raised (reads %#x); the GPU is not touched\n", out);
++	return false;
++}
++
++static bool
++s9g_reset(void)
++{
++	hg_wr(s9g_gpu, S9G_INT_MASK, 0);
++	hg_wr(s9g_gpu, S9G_INT_CLEAR, S9G_RESET_DONE);
++	hg_wr(s9g_gpu, S9G_CMD, 1);                     /* soft reset */
++	if (!s9g_wait(S9G_INT_RAWSTAT, S9G_RESET_DONE, S9G_RESET_DONE, 100000)) {
++		printf("STAR2LTE GPU: soft reset did not finish (%#x): hard reset\n", hg_rd(s9g_gpu, S9G_INT_RAWSTAT));
++		hg_wr(s9g_gpu, S9G_CMD, 2);
++		if (!s9g_wait(S9G_INT_RAWSTAT, S9G_RESET_DONE, S9G_RESET_DONE, 100000)) {
++			return false;
++		}
++	}
++	hg_wr(s9g_gpu, S9G_INT_CLEAR, 0xffffffffu);
++	hg_wr(s9g_gpu, S9G_COHERENCY, 31);
++	hg_wr(s9g_gpu, S9G_L2_MMU_CONFIG, hg_rd(s9g_gpu, S9G_L2_MMU_CONFIG) & ~(0xfu << 24));
++	return true;
++}
++
++static const char *
++s9g_cores(void)
++{
++	uint32_t tiler = hg_rd(s9g_gpu, TILER_PRESENT_LO);
++	hg_wr(s9g_gpu, S9G_L2_PWRON, s9g_l2);
++	if (!s9g_wait(S9G_L2_READY, s9g_l2, s9g_l2, 50000)) {
++		return "the L2";
++	}
++	hg_wr(s9g_gpu, S9G_SHADER_PWRON, s9g_shader);
++	if (!s9g_wait(S9G_SHADER_READY, s9g_shader, s9g_shader, 50000)) {
++		return "the shader cores";
++	}
++	hg_wr(s9g_gpu, S9G_TILER_PWRON, tiler);
++	if (!s9g_wait(S9G_TILER_READY, tiler, tiler, 50000)) {
++		return "the tiler";
++	}
++	return NULL;
++}
++
++static void
++s9g_as(uint64_t transtab, uint32_t transcfg)
++{
++	(void)s9g_wait(S9G_AS0 + 0x28, 1, 0, 50000);
++	hg_wr(s9g_gpu, S9G_AS0 + 0x00, (uint32_t)transtab);
++	hg_wr(s9g_gpu, S9G_AS0 + 0x04, (uint32_t)(transtab >> 32));
++	hg_wr(s9g_gpu, S9G_AS0 + 0x30, transcfg);
++	hg_wr(s9g_gpu, S9G_AS0 + 0x34, 0);
++	hg_wr(s9g_gpu, S9G_AS0 + 0x08, 0x88888888u);
++	hg_wr(s9g_gpu, S9G_AS0 + 0x0c, 0x88888888u);
++	hg_wr(s9g_gpu, S9G_AS0 + 0x18, 1);              /* AS_COMMAND_UPDATE */
++	(void)s9g_wait(S9G_AS0 + 0x28, 1, 0, 50000);
++}
++
++/* A "write value" job in page 4 at GPU address `job`, writing 0xc0ffee01 at +0x800. */
++static bool
++s9g_write_job(uint64_t job, const char *what)
++{
++	volatile uint32_t *w = (volatile uint32_t *)(s9g_mem + 4 * 4096);
++	bzero((void *)(s9g_mem + 4 * 4096), 4096);
++	w[4] = (2u << 1) | 1u | (1u << 16);             /* write value, 64-bit pointers, job index 1 */
++	w[8] = (uint32_t)(job + 0x800);
++	w[9] = (uint32_t)((job + 0x800) >> 32);
++	w[10] = 6;                                      /* a 32-bit immediate */
++	w[12] = 0xc0ffee01u;
++	s9g_flush(4);
++	hg_wr(s9g_gpu, S9G_JOB_MASK, 0);
++	hg_wr(s9g_gpu, S9G_JOB_CLEAR, 0xffffffffu);
++	hg_wr(s9g_gpu, S9G_JS1 + 0x40, (uint32_t)job);
++	hg_wr(s9g_gpu, S9G_JS1 + 0x44, (uint32_t)(job >> 32));
++	hg_wr(s9g_gpu, S9G_JS1 + 0x50, s9g_shader);
++	hg_wr(s9g_gpu, S9G_JS1 + 0x54, 0);
++	hg_wr(s9g_gpu, S9G_JS1 + 0x58, S9G_JS_CONFIG);
++	hg_wr(s9g_gpu, S9G_JS1 + 0x60, 1);              /* start */
++	(void)s9g_wait(S9G_JOB_RAWSTAT, (1u << 1) | (1u << 17), 1u << 1, 100000);
++	s9g_flush(4);
++	uint32_t word = w[0x800 / 4];
++	bool ok = word == 0xc0ffee01u;
++	printf("STAR2LTE GPU: %s: job irq %#x slot status %#x MMU fault %#x, job status %#x, word %#x%s\n", what,
++	    hg_rd(s9g_gpu, S9G_JOB_RAWSTAT), hg_rd(s9g_gpu, S9G_JS1 + 0x24), hg_rd(s9g_gpu, S9G_AS0 + 0x1c), w[0], word,
++	    ok ? " -- THE GPU RAN IT" : " -- not written");
++	hg_wr(s9g_gpu, S9G_JOB_CLEAR, 0xffffffffu);
++	return ok;
++}
++
++static void
++star2lte_gpu_stage2(uint32_t mv)
++{
++	if (!s9g_rail(mv)) {
++		return;
++	}
++	s9g_shader = hg_rd(s9g_gpu, SHADER_PRESENT_LO);
++	s9g_l2 = hg_rd(s9g_gpu, 0x120);
++	if (!s9g_reset()) {
++		printf("STAR2LTE GPU: no reset finished\n");
++		return;
++	}
++	const char *missing = s9g_cores();
++	if (missing != NULL) {
++		printf("STAR2LTE GPU: %s did not power up (ready L2 %#x shader %#x tiler %#x)\n", missing,
++		    hg_rd(s9g_gpu, S9G_L2_READY), hg_rd(s9g_gpu, S9G_SHADER_READY), hg_rd(s9g_gpu, S9G_TILER_READY));
++		return;
++	}
++	printf("STAR2LTE GPU: reset, %u shader cores and the tiler on\n", __builtin_popcount(s9g_shader));
++	if (kmem_alloc_contig(kernel_map, &s9g_mem, S9G_PAGES * 4096, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("STAR2LTE GPU: no memory for the test\n");
++		return;
++	}
++	s9g_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)s9g_mem));
++	for (uint32_t i = 0; i < S9G_PAGES; i++) {
++		s9g_flush(i);
++	}
++	/* 1: identity: the GPU's addresses are physical ones. */
++	s9g_as(0, 2);
++	bool identity = s9g_write_job(s9g_pa + 4 * 4096, "identity AS0");
++	/* 2: AArch64 tables, root -> L1 -> L2 -> L3 -> the job page at S9G_TEST_VA. */
++	volatile uint64_t *pt = (volatile uint64_t *)s9g_mem;
++	bzero((void *)s9g_mem, 4 * 4096);
++	pt[0] = (s9g_pa + 1 * 4096) | S9G_PTE_TABLE;
++	pt[512 + ((S9G_TEST_VA >> 30) & 511)] = (s9g_pa + 2 * 4096) | S9G_PTE_TABLE;
++	pt[1024 + ((S9G_TEST_VA >> 21) & 511)] = (s9g_pa + 3 * 4096) | S9G_PTE_TABLE;
++	pt[1536 + ((S9G_TEST_VA >> 12) & 511)] = (s9g_pa + 4 * 4096) | S9G_PTE_PAGE;
++	for (uint32_t i = 0; i < 4; i++) {
++		s9g_flush(i);
++	}
++	s9g_as(s9g_pa, 6u | ((55u - 48u) << 6) | (1u << 24));
++	bool tables = s9g_write_job(S9G_TEST_VA, "AArch64 tables");
++	printf("STAR2LTE GPU: stage 2 %s (identity %d, tables %d)\n", identity && tables ? "PASSED" : "failed",
++	    identity, tables);
 +}
 +
 +void star2lte_gpu_probe(void);
@@ -195,11 +427,17 @@ index 65a82e8..59379f9 100644
 +	printf("STAR2LTE GPU: shader_present %#x:%#x tiler_present %#x l2_present %#x\n",
 +	    hg_rd(gpu, SHADER_PRESENT_LO + 4), hg_rd(gpu, SHADER_PRESENT_LO), hg_rd(gpu, TILER_PRESENT_LO),
 +	    hg_rd(gpu, 0x120));
++	if (mode >= 3) {
++		uint32_t mv = 750;
++		PE_parse_boot_argn("s9gpu_mv", &mv, sizeof(mv));
++		s9g_gpu = gpu;
++		star2lte_gpu_stage2(mv);
++	}
 +}
 +#endif
  #endif /* ARM64_BOARD_CONFIG_HEROLTE */
 diff --git a/bsd/dev/herolte_touch.c b/bsd/dev/herolte_touch.c
-index a2772e1..85aab02 100644
+index a2772e1..2139b81 100644
 --- a/bsd/dev/herolte_touch.c
 +++ b/bsd/dev/herolte_touch.c
 @@ -13,6 +13,15 @@
@@ -355,7 +593,7 @@ index a2772e1..85aab02 100644
  	if (*lines < 64 && action != 2) {
  		(*lines)++;
  		printf("HEROLTE TOUCH: id=%d action=%u raw=%u,%u -> %d,%d\n", tid, action, rx, ry, x, y);
-@@ -722,6 +788,219 @@ ht_event(unsigned *lines)
+@@ -722,6 +788,240 @@ ht_event(unsigned *lines)
  	return true;
  }
  
@@ -539,6 +777,27 @@ index a2772e1..85aab02 100644
 +	return s9_pmic_write(reg, (uint8_t)((v & 0x3f) | (mode << 6)));
 +}
 +
++/* The PMIC for other drivers (herolte_gpu.c: the GPU's BUCK6), through the
++ * same ACPM channel; false if ACPM is not usable or the APM refused. */
++bool star2lte_pmic_read(uint8_t reg, uint8_t *val);
++bool star2lte_pmic_write(uint8_t reg, uint8_t val);
++bool
++star2lte_pmic_read(uint8_t reg, uint8_t *val)
++{
++	if (!s9_ch.len && !s9_acpm_init()) {
++		return false;
++	}
++	return s9_pmic_read(reg, val);
++}
++bool
++star2lte_pmic_write(uint8_t reg, uint8_t val)
++{
++	if (!s9_ch.len && !s9_acpm_init()) {
++		return false;
++	}
++	return s9_pmic_write(reg, val);
++}
++
 +/* Power-cycle the IC: both LDOs off (mode 0), then s9_touch_power_on(). */
 +static void
 +s9_touch_power_off(void)
@@ -575,7 +834,7 @@ index a2772e1..85aab02 100644
  static void
  ht_thread(__unused void *arg, __unused wait_result_t wr)
  {
-@@ -730,9 +1009,9 @@ ht_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -730,9 +1030,9 @@ ht_thread(__unused void *arg, __unused wait_result_t wr)
  
  	/* Let the root mount and the persistent log start first. */
  	ht_msleep(3000);
@@ -588,7 +847,7 @@ index a2772e1..85aab02 100644
  	printf("HEROLTE TOUCH: HSI2C ctl=%#x conf=%#x fs1=%#x fs2=%#x fs3=%#x trans=%#x (as found)\n",
  	    ht_rd(ht_i2c, HSI2C_CTL), ht_rd(ht_i2c, HSI2C_CONF), ht_rd(ht_i2c, HSI2C_FS1),
  	    ht_rd(ht_i2c, HSI2C_FS2), ht_rd(ht_i2c, HSI2C_FS3), ht_rd(ht_i2c, HSI2C_TRANS));
-@@ -741,6 +1020,30 @@ ht_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -741,6 +1041,30 @@ ht_thread(__unused void *arg, __unused wait_result_t wr)
  	 * at ~1 s did not). 0215 read the APM state: config=0x1 (powered),
  	 * option=0 (held), firmware vectors in its SRAM, mailbox idle.
  	 */
@@ -619,7 +878,7 @@ index a2772e1..85aab02 100644
  	int mode = 1;
  	PE_parse_boot_argn("herotouch", &mode, sizeof(mode));
  	ht_apm_probe();
-@@ -753,12 +1056,25 @@ ht_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -753,12 +1077,25 @@ ht_thread(__unused void *arg, __unused wait_result_t wr)
  	/* sec_ts_power() 5 ms, then probe waits 60 ms for the IC to boot. */
  	ht_msleep(70);
  	printf("HEROLTE TOUCH: powered: GPF1 dat=%#x (SDA/SCL should be high) GPA1 dat=%#x\n",
@@ -646,7 +905,7 @@ index a2772e1..85aab02 100644
  	bool ok = ht_read(SEC_TS_READ_BOOT_STATUS, b, 1);
  	printf("HEROLTE TOUCH: boot status ok=%d %#x (0x20 = app mode)\n", ok, b[0]);
  	if (!ok) {
-@@ -768,9 +1084,11 @@ ht_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -768,9 +1105,11 @@ ht_thread(__unused void *arg, __unused wait_result_t wr)
  	if (ht_read(SEC_TS_READ_DEVICE_ID, b, 5)) {
  		printf("HEROLTE TOUCH: device id %02x %02x %02x %02x %02x\n", b[0], b[1], b[2], b[3], b[4]);
  	}
@@ -658,7 +917,7 @@ index a2772e1..85aab02 100644
  	if (ht_read(SEC_TS_READ_TS_STATUS, b, 4)) {
  		printf("HEROLTE TOUCH: ts status %02x %02x %02x %02x\n", b[0], b[1], b[2], b[3]);
  	}
-@@ -785,7 +1103,32 @@ ht_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -785,7 +1124,32 @@ ht_thread(__unused void *arg, __unused wait_result_t wr)
  	printf("HEROLTE TOUCH: sensing, INT=%d; polling every 5 ms\n", ht_int_low());
  
  	unsigned failures = 0, ticks = 0, last_moves = 0, last_retries = 0, last_lost = 0;
@@ -691,7 +950,7 @@ index a2772e1..85aab02 100644
  		/* Every ~10 s with activity: movement events and I2C recoveries. */
  		if (++ticks % 2000 == 0 && (ht_moves != last_moves || ht_retries != last_retries ||
  		    ht_lost != last_lost)) {
-@@ -826,7 +1169,12 @@ herolte_touch_probe(void)
+@@ -826,7 +1190,12 @@ herolte_touch_probe(void)
  	ht_alive = ml_io_map(HT_ALIVE_PA, 0x1000);
  	ht_pins = ml_io_map(HT_PINS_PA, 0x1000);
  	ht_i2c = ml_io_map(HT_HSI2C_PA, 0x1000);
