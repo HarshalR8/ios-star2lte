@@ -23,6 +23,15 @@ cd "$WORK"
 [ -d mesa ] || git clone -q --depth 1 --branch "$MESA_TAG" https://gitlab.freedesktop.org/mesa/mesa.git mesa
 [ -d libdrm ] || git clone -q --depth 1 --branch "$LIBDRM_TAG" https://gitlab.freedesktop.org/mesa/drm.git libdrm
 python3 "$HERE/patch-mesa.py" mesa
+# Patches from danstronics/ios-s9plus-exynos (patches/README.md), where they apply.
+for p in "$HERE"/patches/*.patch; do
+  [ -e "$p" ] || continue
+  if git -C mesa apply --check "$p" 2>/dev/null; then
+    git -C mesa apply "$p" && echo "applied $(basename "$p")"
+  else
+    echo "skipped $(basename "$p") (does not apply to $MESA_TAG)"
+  fi
+done
 
 # The libdrm stand-in, and a pkg-config file pointing Mesa at it.
 mkdir -p drm-standin pc
