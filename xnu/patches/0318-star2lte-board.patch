@@ -100,7 +100,7 @@ index 5e1f965..372c027 100644
  		return false;
  	}
 diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
-index 65a82e8..67232b7 100644
+index 65a82e8..91c99f7 100644
 --- a/bsd/dev/herolte_gpu.c
 +++ b/bsd/dev/herolte_gpu.c
 @@ -36,12 +36,36 @@ bool herolte_gpu_map(uint64_t va, const uint64_t *pages, unsigned n);
@@ -317,7 +317,7 @@ index 65a82e8..67232b7 100644
  	}
  	__asm__ volatile ("dsb sy" ::: "memory");
  	return hgp_mmu_flush(HGU_VA_BASE, 30);
-@@ -3049,4 +3123,332 @@ herolte_gpu_probe(void)
+@@ -3049,4 +3123,334 @@ herolte_gpu_probe(void)
  		thread_deallocate(thread);
  	}
  }
@@ -384,6 +384,8 @@ index 65a82e8..67232b7 100644
 +#include <arm/caches_internal.h>
 +extern bool star2lte_pmic_read(uint8_t reg, uint8_t *val);
 +extern bool star2lte_pmic_write(uint8_t reg, uint8_t val);
++/* osfmk, not exported to the BSD layer (as in herolte_ufs.c) */
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 +
 +#define S9G_B6CTRL          0x2a
 +#define S9G_B6OUT           0x2b
