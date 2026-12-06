@@ -212,6 +212,24 @@ the CRASH line, then stock after two launches); dyld flags for hero-run's childr
 can insert the shim with `DYLD_PRINT_LIBRARIES=1`; drop-zone deletes (`herolte-drop.py
 mgcache.gone=-`) to clear the marker. HakiOS's bridge dropped as `lib/libheroeagl.dylib`.
 
+## Boot 23 (2026-12-06, kernel run 47600139341, `herogl=3`, no `a5fb_keep_on`)
+
+- backboardd (both shim launches): `CRASH backboardd reason ns 6 code 0x9: tried:
+  '/private/var/herolte/lib/libheroeagl.dylib' (errno=13)`; the third launch ran stock.
+- hero-run's test (root, DYLD_INSERT from test.env) loaded the same file (HakiOS's bridge):
+  `OpenGL ES 3.1 Mesa 25.0.7; Mali-G72 (Panfrost)`, and CoreAnimation drew its frames on the
+  G72 in 1.5-6 ms (first frames of a shader 50-250 ms). So the GPU path works; backboardd
+  cannot open the file. Guess: backboardd runs as mobile and a directory or file under
+  /private/var/herolte is not readable by others (no sandbox or signature hook denies opens here).
+- Drop zone removed `mgcache.gone`; hero-run then removed
+  `systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist`, so
+  the next boot answers anew (red bar check).
+- Display: `display off` / `display on` now honoured (auto-lock fades to black).
+- Still CPU-composited: backboardd 280%, SpringBoard 130-180%, about 10 fps; user: "still laggy".
+
+Next (kernel run 47601642736): the drop zone sets 0755 on its directories and each file's mode
+(logging the old mode/owner), and the backboardd line logs its uid/gid.
+
 ## Hardware map (from sources, unverified on the phone)
 
 Sources: `LineageOS/android_kernel_samsung_universal9810` branch
