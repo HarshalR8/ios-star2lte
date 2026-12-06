@@ -182,6 +182,36 @@ path, which herodrm/Mesa/EAGL already use.
   the link, then the S7's own Broadcom msgbuf driver adapted from BCM4359 to BCM4361, firmware
   from the phone's VENDOR partition.
 
+## Boots 20-22 (2026-12-05/06): HeroGPU up, shim silent, the "freeze"
+
+All three: XR canvas, `cpus=4 s9gpu=4`, HeroGPU and IOAcceleratorES registered on the G72.
+
+- **Boot 20 (`herogl=1`):** home screen, about 10% smoother than boot 18 (user). Red status bar
+  with "rdar:45025538" still there.
+- **Boot 21 (`herogl=2`, `vm_compression_limit=98304`):** stuck a long time at the Apple logo on
+  `_nexus_register identityservices(54): nxprov_create`, then reached the home screen; very laggy.
+- **Boot 22 (bank2 1536 MB, `heronoexec` + healthappd):** backboardd pid 58 got the shim
+  (`EAGL shim inserted (herogl=2)`, AMFI dyld flags 0x23), but no process other than autorun
+  ever logged through HeroGPU: the shim's constructor never ran. Flags 0x23 include "failed
+  insertion allowed", so dyld skips a shim it cannot load without a word. hero-run's
+  `eagl_ca_test` is not linked to the shim and got no DYLD_INSERT (Apple's OpenGLES answered,
+  `FAIL EAGLContext ES3 current`). Memory at 240 s: 30 MB free, 654 active, 627 inactive.
+- **The "freeze" (every boot since 11):** `A5XELTE FB: display-off request ignored
+  (a5fb_keep_on)`. When iOS auto-locks, backboardd turns the display off and stops drawing;
+  `a5fb_keep_on=1` (an S7 boot-arg) kept the last frame on the panel, so the phone looked
+  frozen and took no touches (iOS thought the screen was off). Boot 22: the request at about
+  190 s, no frames after it, touches still reached SweetHID, and Power brought it back ("display
+  on", 11.5 fps). Fix: no `a5fb_keep_on`; auto-lock then fades to black and Power wakes it.
+- **Red bar:** hero-run never logged removing MobileGestalt's cache in any S9+ boot, so its
+  `mgcache.gone` marker was already there and the cache from the native (1125x2436) boots was
+  never cleared. Guess, not verified: the stale cache is what leaves UIKit without a status bar
+  provider for the XR canvas.
+
+Next (kernel run 47600139341): `herogl=3` (no failed insertion for backboardd: dyld's reason in
+the CRASH line, then stock after two launches); dyld flags for hero-run's children so test.env
+can insert the shim with `DYLD_PRINT_LIBRARIES=1`; drop-zone deletes (`herolte-drop.py
+mgcache.gone=-`) to clear the marker. HakiOS's bridge dropped as `lib/libheroeagl.dylib`.
+
 ## Hardware map (from sources, unverified on the phone)
 
 Sources: `LineageOS/android_kernel_samsung_universal9810` branch
