@@ -230,6 +230,23 @@ mgcache.gone=-`) to clear the marker. HakiOS's bridge dropped as `lib/libheroeag
 Next (kernel run 47601642736): the drop zone sets 0755 on its directories and each file's mode
 (logging the old mode/owner), and the backboardd line logs its uid/gid.
 
+## Boot 24 (2026-12-06, kernel run 47601642736): backboardd on the G72
+
+- `HEROLTE DROP: /private/var/herolte was 744 uid 0 gid 0 flags 0x0 -> 755`; backboardd runs as
+  uid 501 (mobile). The shim (HakiOS's bridge) then loaded in backboardd: `EAGL shim loaded
+  (pid 58)`, frames of 4.4-6 ms (1.2 ms waiting, 1.1 ms copying out, "1 drawn in place").
+- User: page swipes better, app open/close still laggy with delays, "slightly better" overall.
+- backboardd 20-50% (was 280%), but kernel_task 100-230%, even with backboardd idle; MB free
+  25-29. Display: about 10 fps, every frame 4+ vsyncs after the last (gaps 0/0/0/54), avg scaler
+  copy 13 ms, the vsync timer itself late (missed += about 27 per 5 s). Kernel tick samples:
+  memmove and sweet_fb_copy_band.
+- Guess: memory pressure (Mesa and GPU buffers in backboardd) keeps the compressor/pageout busy,
+  and only the 4 A55s run (`cpus=4`): the 4 Mongoose M3s were never tried on the S9+.
+
+Boot 25: same kernel, `cpus=8`, and heronoexec + siriinferenced, remindd, maild, financed,
+nanotimekitcompaniond, SiriTTSSynthesizerAU (busy in boots 22-24). The cmdline limit is 607
+characters (BOOT_LINE_LENGTH 608): 591 used.
+
 ## Hardware map (from sources, unverified on the phone)
 
 Sources: `LineageOS/android_kernel_samsung_universal9810` branch
