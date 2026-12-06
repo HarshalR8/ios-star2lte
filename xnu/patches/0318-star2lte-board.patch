@@ -111,7 +111,7 @@ index 9576d7d..3fe95f1 100644
  	}
  }
 diff --git a/bsd/dev/herolte_drop.c b/bsd/dev/herolte_drop.c
-index d3e8ed8..1368930 100644
+index d3e8ed8..be013b0 100644
 --- a/bsd/dev/herolte_drop.c
 +++ b/bsd/dev/herolte_drop.c
 @@ -11,7 +11,8 @@
@@ -133,7 +133,55 @@ index d3e8ed8..1368930 100644
  int herolte_ufs_read_before_log(uint64_t back, uint32_t count, void *dst);
  void herolte_drop_apply(void);
  
-@@ -281,6 +284,10 @@ hdrop_install(void)
+@@ -129,6 +132,39 @@ hdrop_mkdir(const char *path, int mode, vfs_context_t ctx)
+ 	return error;
+ }
+ 
++/*
++ * star2lte: set path's mode (backboardd runs as mobile; boot 23's dyld got
++ * EACCES on the shim that root's test loaded). The old owner, mode and
++ * flags are logged when they change.
++ */
++static void
++hdrop_chmod(const char *path, int mode, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int error = vnode_lookup(path, 0, &vp, ctx);
++	if (error) {
++		printf("HEROLTE DROP: chmod %s: lookup %d\n", path, error);
++		return;
++	}
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_mode);
++	VATTR_WANTED(&va, va_uid);
++	VATTR_WANTED(&va, va_gid);
++	VATTR_WANTED(&va, va_flags);
++	if (vnode_getattr(vp, &va, ctx) == 0 && (va.va_mode & ALLPERMS) != (mode & ALLPERMS)) {
++		printf("HEROLTE DROP: %s was %o uid %u gid %u flags 0x%x -> %o\n", path,
++		    va.va_mode & ALLPERMS, va.va_uid, va.va_gid, va.va_flags, mode & ALLPERMS);
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_mode, mode & ALLPERMS);
++		error = vnode_setattr(vp, &va, ctx);
++		if (error) {
++			printf("HEROLTE DROP: chmod %s: %d\n", path, error);
++		}
++	}
++	vnode_put(vp);
++}
++
+ /* Write size bytes at payload offset data into path. */
+ static int
+ hdrop_file(struct hdrop_reader *r, const char *path, int mode, uint64_t data, uint64_t size,
+@@ -257,6 +293,7 @@ hdrop_install(void)
+ 	unsigned files = 0, failed = 0;
+ 	char path[HDROP_MAX_PATH + 1];
+ 	(void)hdrop_mkdir("/private/var/herolte", 0755, ctx);
++	hdrop_chmod("/private/var/herolte", 0755, ctx);
+ 	if (hdrop_installed_id(ctx) == h.id) {
+ 		printf("HEROLTE DROP: package %llu already installed\n", h.id);
+ 		goto out;
+@@ -281,11 +318,21 @@ hdrop_install(void)
  		int error;
  		if (strncmp(path, HDROP_PREFIX, strlen(HDROP_PREFIX)) != 0 || hdrop_has_dotdot(path)) {
  			error = EPERM;
@@ -144,11 +192,30 @@ index d3e8ed8..1368930 100644
  		} else if (e.mode == 0) {
  			error = hdrop_mkdir(path, 0755, ctx);
  			error = error == EEXIST ? 0 : error;
++			if (!error) {
++				hdrop_chmod(path, 0755, ctx);
++			}
+ 		} else {
+ 			error = hdrop_file(&r, path, (int)e.mode, data, e.size, ctx);
++			if (!error) {
++				hdrop_chmod(path, (int)e.mode, ctx);
++			}
+ 		}
+ 		if (error) {
+ 			failed++;
 diff --git a/bsd/dev/herolte_gl.c b/bsd/dev/herolte_gl.c
-index 5e1f965..04b929e 100644
+index 5e1f965..fc274a6 100644
 --- a/bsd/dev/herolte_gl.c
 +++ b/bsd/dev/herolte_gl.c
-@@ -42,7 +42,9 @@ uint64_t herolte_gl_dyld_flags(void);
+@@ -18,6 +18,7 @@
+ #include <sys/systm.h>
+ #include <sys/vnode.h>
+ #include <sys/proc.h>
++#include <sys/kauth.h>
+ #include <string.h>
+ #include <pexpert/pexpert.h>
+ 
+@@ -42,7 +43,9 @@ uint64_t herolte_gl_dyld_flags(void);
   */
  #define AMFI_DYLD_OUTPUT_ALLOW_AT_PATH                  (1ull << 0)
  #define AMFI_DYLD_OUTPUT_ALLOW_PATH_VARS                (1ull << 1)
@@ -158,7 +225,7 @@ index 5e1f965..04b929e 100644
  
  static int hgl_mode = -1;
  static int hgl_launches;
-@@ -54,6 +56,22 @@ static int hgl_sb_launches;
+@@ -54,6 +57,22 @@ static int hgl_sb_launches;
  static int hgl_app_pids[HGL_APP_PIDS];  /* the latest applications that got libheroapp */
  static unsigned hgl_app_next;
  
@@ -181,7 +248,7 @@ index 5e1f965..04b929e 100644
  uint64_t
  herolte_gl_dyld_flags(void)
  {
-@@ -61,11 +79,16 @@ herolte_gl_dyld_flags(void)
+@@ -61,11 +80,16 @@ herolte_gl_dyld_flags(void)
  	for (unsigned i = 0; i < HGL_APP_PIDS; i++) {
  		app = app || hgl_app_pids[i] == proc_selfpid();
  	}
@@ -201,7 +268,7 @@ index 5e1f965..04b929e 100644
  }
  
  /*
-@@ -75,7 +98,7 @@ herolte_gl_dyld_flags(void)
+@@ -75,7 +99,7 @@ herolte_gl_dyld_flags(void)
   * and bluetoothd (no Bluetooth driver) was relaunched every few seconds:
   * together with launchd's respawns, ~3 of the 8 cores the UI needs.
   */
@@ -210,7 +277,7 @@ index 5e1f965..04b929e 100644
  static int hgl_noexec_init;
  
  static bool
-@@ -96,6 +119,29 @@ herolte_noexec(const char *path)
+@@ -96,6 +120,29 @@ herolte_noexec(const char *path)
  	if (strcmp(base, "AegirPoster") == 0) {
  		return true;
  	}
@@ -240,6 +307,18 @@ index 5e1f965..04b929e 100644
  	if (hgl_noexec[0] == '\0') {
  		return false;
  	}
+@@ -181,8 +228,9 @@ herolte_gl_env(const char *path, int pid, const char **extra, int max)
+ 		extra[n++] = "EAGL_SHIM_DEBUG=1";
+ 	}
+ 	hgl_pid = pid;
+-	printf("HEROLTE GL: backboardd launch %d (pid %d): EAGL shim inserted (herogl=%d)\n",
+-	    launch, hgl_pid, hgl_mode);
++	kauth_cred_t cred = kauth_cred_get();
++	printf("HEROLTE GL: backboardd launch %d (pid %d, uid %u gid %u): EAGL shim inserted (herogl=%d)\n",
++	    launch, hgl_pid, kauth_cred_getuid(cred), kauth_cred_getgid(cred), hgl_mode);
+ 	return n;
+ }
+ #endif /* ARM64_BOARD_CONFIG_HEROLTE */
 diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
 index 65a82e8..91c99f7 100644
 --- a/bsd/dev/herolte_gpu.c
