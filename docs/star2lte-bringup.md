@@ -247,6 +247,13 @@ Boot 25: same kernel, `cpus=8`, and heronoexec + siriinferenced, remindd, maild,
 nanotimekitcompaniond, SiriTTSSynthesizerAU (busy in boots 22-24). The cmdline limit is 607
 characters (BOOT_LINE_LENGTH 608): 591 used.
 
+## Boot 25 (2026-12-06): `cpus=8` panics before the persistent log
+
+User: "4 cores not started", kernel panic; on the second try the phone powered itself off. The
+persistent log starts after CPU bring-up, so nothing was recorded (the pull returned boot 24's
+log unchanged). No photo yet. BOOT still holds boot 25: next session, either photograph its
+panic screen or flash `out/xnu-boot-24.img` back (4 cores, GPU compositing, works).
+
 ## Hardware map (from sources, unverified on the phone)
 
 Sources: `LineageOS/android_kernel_samsung_universal9810` branch
