@@ -110,11 +110,98 @@ index 9576d7d..3fe95f1 100644
  		a5_keys_wait();
  	}
  }
+diff --git a/bsd/dev/herolte_drop.c b/bsd/dev/herolte_drop.c
+index d3e8ed8..1368930 100644
+--- a/bsd/dev/herolte_drop.c
++++ b/bsd/dev/herolte_drop.c
+@@ -11,7 +11,8 @@
+  * Paths are absolute and must start with /private/var/herolte/. Once
+  * launchd has remounted the root volume read-write, every entry is written
+  * into it as root:wheel with its mode, unless that package (by id) is
+- * already installed. Boot-arg herodrop=0 skips it.
++ * already installed. Boot-arg herodrop=0 skips it. Mode 0xffffffff with no
++ * data removes the file instead (a missing file counts as removed).
+  */
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+ #include <sys/param.h>
+@@ -33,6 +34,8 @@
+ extern vnode_t rootvnode;
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
++extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
++#define HDROP_MODE_DELETE 0xffffffffu
+ int herolte_ufs_read_before_log(uint64_t back, uint32_t count, void *dst);
+ void herolte_drop_apply(void);
+ 
+@@ -281,6 +284,10 @@ hdrop_install(void)
+ 		int error;
+ 		if (strncmp(path, HDROP_PREFIX, strlen(HDROP_PREFIX)) != 0 || hdrop_has_dotdot(path)) {
+ 			error = EPERM;
++		} else if (e.mode == HDROP_MODE_DELETE) {
++			error = unlink1(ctx, NULLVP, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
++			printf("HEROLTE DROP: %s: removed (%d)\n", path, error);
++			error = error == ENOENT ? 0 : error;
+ 		} else if (e.mode == 0) {
+ 			error = hdrop_mkdir(path, 0755, ctx);
+ 			error = error == EEXIST ? 0 : error;
 diff --git a/bsd/dev/herolte_gl.c b/bsd/dev/herolte_gl.c
-index 5e1f965..372c027 100644
+index 5e1f965..04b929e 100644
 --- a/bsd/dev/herolte_gl.c
 +++ b/bsd/dev/herolte_gl.c
-@@ -75,7 +75,7 @@ herolte_gl_dyld_flags(void)
+@@ -42,7 +42,9 @@ uint64_t herolte_gl_dyld_flags(void);
+  */
+ #define AMFI_DYLD_OUTPUT_ALLOW_AT_PATH                  (1ull << 0)
+ #define AMFI_DYLD_OUTPUT_ALLOW_PATH_VARS                (1ull << 1)
++#define AMFI_DYLD_OUTPUT_ALLOW_PRINT_VARS               (1ull << 4)
+ #define AMFI_DYLD_OUTPUT_ALLOW_FAILED_LIBRARY_INSERTION (1ull << 5)
++#define AMFI_DYLD_OUTPUT_ALLOW_LIBRARY_INTERPOSING      (1ull << 6)
+ 
+ static int hgl_mode = -1;
+ static int hgl_launches;
+@@ -54,6 +56,22 @@ static int hgl_sb_launches;
+ static int hgl_app_pids[HGL_APP_PIDS];  /* the latest applications that got libheroapp */
+ static unsigned hgl_app_next;
+ 
++/*
++ * star2lte: the test programs hero-run (the drop zone's autorun) starts get
++ * the same answer, so test.env can insert the shim and set DYLD_PRINT_*
++ * (their stderr reaches the log through hero-run). herogl=3: no failed
++ * insertion allowed for backboardd, so a shim dyld cannot load stops it with
++ * dyld's reason in the CRASH line (two launches, then stock) instead of
++ * being skipped without a word.
++ */
++static bool
++hgl_autorun_child(void)
++{
++	char name[MAXCOMLEN + 1] = "";
++	proc_name(proc_selfppid(), name, sizeof(name));
++	return strcmp(name, "autorun") == 0;
++}
++
+ uint64_t
+ herolte_gl_dyld_flags(void)
+ {
+@@ -61,11 +79,16 @@ herolte_gl_dyld_flags(void)
+ 	for (unsigned i = 0; i < HGL_APP_PIDS; i++) {
+ 		app = app || hgl_app_pids[i] == proc_selfpid();
+ 	}
+-	if (!app && (hgl_pid < 0 || proc_selfpid() != hgl_pid) && (hgl_sb_pid < 0 || proc_selfpid() != hgl_sb_pid)) {
++	bool bbd = hgl_pid >= 0 && proc_selfpid() == hgl_pid;
++	if (!app && !bbd && (hgl_sb_pid < 0 || proc_selfpid() != hgl_sb_pid) && !hgl_autorun_child()) {
+ 		return 0;
+ 	}
+-	return AMFI_DYLD_OUTPUT_ALLOW_AT_PATH | AMFI_DYLD_OUTPUT_ALLOW_PATH_VARS |
+-	       AMFI_DYLD_OUTPUT_ALLOW_FAILED_LIBRARY_INSERTION;
++	uint64_t flags = AMFI_DYLD_OUTPUT_ALLOW_AT_PATH | AMFI_DYLD_OUTPUT_ALLOW_PATH_VARS |
++	    AMFI_DYLD_OUTPUT_ALLOW_PRINT_VARS | AMFI_DYLD_OUTPUT_ALLOW_LIBRARY_INTERPOSING;
++	if (!(bbd && hgl_mode >= 3)) {
++		flags |= AMFI_DYLD_OUTPUT_ALLOW_FAILED_LIBRARY_INSERTION;
++	}
++	return flags;
+ }
+ 
+ /*
+@@ -75,7 +98,7 @@ herolte_gl_dyld_flags(void)
   * and bluetoothd (no Bluetooth driver) was relaunched every few seconds:
   * together with launchd's respawns, ~3 of the 8 cores the UI needs.
   */
@@ -123,7 +210,7 @@ index 5e1f965..372c027 100644
  static int hgl_noexec_init;
  
  static bool
-@@ -96,6 +96,29 @@ herolte_noexec(const char *path)
+@@ -96,6 +119,29 @@ herolte_noexec(const char *path)
  	if (strcmp(base, "AegirPoster") == 0) {
  		return true;
  	}

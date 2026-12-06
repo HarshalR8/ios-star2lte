@@ -11,7 +11,7 @@ boot as root (launchd job com.herolte.autorun, tools/herolte-tune-ios-root.sh).
   herolte-drop.py ADB --clear
 
 DEST=SRC: DEST is relative to /private/var/herolte/ (directories are created);
-files keep SRC's executable bit (mode 0755 or 0644). Run with the phone in
+files keep SRC's executable bit (mode 0755 or 0644). DEST=- removes DEST. Run with the phone in
 TWRP, /data unmounted.
 """
 import argparse
@@ -46,6 +46,9 @@ def pack(items):
             if d not in dirs:
                 dirs.add(d)
                 entries.append((d, 0, b''))
+        if src == '-':          # DEST=- removes DEST (kernels with drop deletes, star2lte)
+            entries.append((PREFIX + dest, 0xffffffff, b''))
+            continue
         data = open(src, 'rb').read()
         mode = 0o755 if os.access(src, os.X_OK) or dest == 'autorun' else 0o644
         entries.append((PREFIX + dest, mode, data))
@@ -90,7 +93,7 @@ def main():
     os.remove(local)
     ok = back == hashlib.sha256(blob).hexdigest()
     for path, mode, data in entries:
-        print(f'  {"dir " if mode == 0 else oct(mode)} {path} {len(data)} bytes')
+        print(f'  {"dir " if mode == 0 else "del " if mode == 0xffffffff else oct(mode)} {path} {len(data)} bytes')
     print(f'package {ident}: {len(blob)} bytes at block {first} -> {"verified" if ok else "MISMATCH"}')
     sys.exit(0 if ok else 1)
 
